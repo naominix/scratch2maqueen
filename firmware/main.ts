@@ -13,15 +13,6 @@ const frame = pins.createBuffer(20)
 const motorPacket = pins.createBuffer(3)
 const motorAddress = 0x10
 
-// The bottom lamps are a WS2812 strip on P15 (both chassis
-// generations, 4 lamps). MakeCode core already ships a native
-// sender for micro:bit V1 and V2 (light::sendWS2812Buffer), so
-// the firmware only needs this shim declaration.
-namespace GlowDriver {
-    //% shim=light::sendWS2812Buffer
-    export function sendBuffer(buf: Buffer, pin: DigitalPin): void { }
-}
-
 function drive(register: number, requestedSpeed: number) {
     const speed = Math.constrain(requestedSpeed, -255, 255)
     motorPacket[0] = register
@@ -211,18 +202,6 @@ function run() {
             writeWord(16, input.acceleration(Dimension.Z))
         }
         LegacyBle.publish(frame)
-        const glow = LegacyBle.underglow()
-        if (glow.length == 12) {
-            // The Scratch side sends red, green, blue per lamp;
-            // the WS2812 wire order is green, red, blue.
-            const wire = pins.createBuffer(12)
-            for (let i = 0; i < 4; i++) {
-                wire[3 * i] = glow[3 * i + 1]
-                wire[3 * i + 1] = glow[3 * i]
-                wire[3 * i + 2] = glow[3 * i + 2]
-            }
-            GlowDriver.sendBuffer(wire, DigitalPin.P15)
-        }
         kind = kind == 3 ? 1 : kind + 1
         basic.pause(notifyInterval)
     })
