@@ -13,6 +13,15 @@ const frame = pins.createBuffer(20)
 const motorPacket = pins.createBuffer(3)
 const motorAddress = 0x10
 
+// The bottom lamps are a WS2812 strip on P15 (both chassis
+// generations, 4 lamps). MakeCode core already ships a native
+// sender for micro:bit V1 and V2 (light::sendWS2812Buffer), so
+// the firmware only needs this shim declaration.
+namespace GlowDriver {
+    //% shim=light::sendWS2812Buffer
+    export function sendBuffer(buf: Buffer, pin: DigitalPin): void { }
+}
+
 function drive(register: number, requestedSpeed: number) {
     const speed = Math.constrain(requestedSpeed, -255, 255)
     motorPacket[0] = register
@@ -56,19 +65,33 @@ function initV5Chassis() {
 let lastHeadlightLeft = -1
 let lastHeadlightRight = -1
 
-function writeHeadlightsV5(leftOn: number, rightOn: number) {
-    // V5 headlights are RGB lamps on the chassis chip. The Scratch
-    // blocks only switch them on/off, so on maps to white and off to
-    // black. Write only on change so the periodic vehicle loop does
+function writeHeadlightCodesV5(leftCode: number, rightCode: number) {
+    // V5 headlights are RGB lamps on the chassis chip, set by color
+    // code. Write only on change so the periodic vehicle loop does
     // not flood the chassis chip with I2C traffic.
-    if (leftOn != lastHeadlightLeft) {
-        writeRegister(v5HeadlightLeftRegister, leftOn ? v5HeadlightWhite : v5HeadlightOff)
-        lastHeadlightLeft = leftOn
+    if (leftCode != lastHeadlightLeft) {
+        writeRegister(v5HeadlightLeftRegister, leftCode)
+        lastHeadlightLeft = leftCode
     }
-    if (rightOn != lastHeadlightRight) {
-        writeRegister(v5HeadlightRightRegister, rightOn ? v5HeadlightWhite : v5HeadlightOff)
-        lastHeadlightRight = rightOn
+    if (rightCode != lastHeadlightRight) {
+        writeRegister(v5HeadlightRightRegister, rightCode)
+        lastHeadlightRight = rightCode
     }
+}
+
+function headlightCodesV5(leds: number): number {
+    // Command slot 2 carries the V5 headlight colors set by the
+    // V5-only Scratch blocks: low byte = left color code, high byte =
+    // right color code. A byte of 0 means that side has not received
+    // a color command since connecting, so it falls back to the
+    // legacy LED on/off bits (on = white, off = black). Once a color
+    // is set for a side, the color wins for that side.
+    const colors = LegacyBle.command(2)
+    const leftColor = colors & 0xff
+    const rightColor = (colors >> 8) & 0xff
+    const leftCode = leftColor != 0 ? leftColor : ((leds >> 3) & 1 ? v5HeadlightWhite : v5HeadlightOff)
+    const rightCode = rightColor != 0 ? rightColor : ((leds >> 2) & 1 ? v5HeadlightWhite : v5HeadlightOff)
+    return leftCode | (rightCode << 8)
 }
 
 function readLineStateV5(): number {
@@ -101,7 +124,7 @@ function run() {
         drive(0x00, 0)
         drive(0x02, 0)
         if (chassisV5) {
-            writeHeadlightsV5(0, 0)
+            writeHeadlightCodesV5(v5HeadlightOff, v5HeadlightOff)
         } else {
             pins.digitalWritePin(DigitalPin.P8, 0)
             pins.digitalWritePin(DigitalPin.P12, 0)
@@ -145,7 +168,8 @@ function run() {
                 let leftLine = 0
                 let rightLine = 0
                 if (chassisV5) {
-                    writeHeadlightsV5((leds >> 3) & 1, (leds >> 2) & 1)
+                    const codes = headlightCodesV5(leds)
+                    writeHeadlightCodesV5(codes & 0xff, (codes >> 8) & 0xff)
                     // V5 line state bits: left = bit 2, right = bit 0,
                     // and a bit is 1 on black. The legacy Scratch values
                     // are the GPIO levels of the original chassis
@@ -187,6 +211,18 @@ function run() {
             writeWord(16, input.acceleration(Dimension.Z))
         }
         LegacyBle.publish(frame)
+        const glow = LegacyBle.underglow()
+        if (glow.length == 12) {
+            // The Scratch side sends red, green, blue per lamp;
+            // the WS2812 wire order is green, red, blue.
+            const wire = pins.createBuffer(12)
+            for (let i = 0; i < 4; i++) {
+                wire[3 * i] = glow[3 * i + 1]
+                wire[3 * i + 1] = glow[3 * i]
+                wire[3 * i + 2] = glow[3 * i + 2]
+            }
+            GlowDriver.sendBuffer(wire, DigitalPin.P15)
+        }
         kind = kind == 3 ? 1 : kind + 1
         basic.pause(notifyInterval)
     })

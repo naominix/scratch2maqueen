@@ -5,4 +5,6 @@ declare namespace LegacyBle {
     function command(slot: number): number;
     //% shim=LegacyBle::publish
     function publish(frame: Buffer): void;
+    //% shim=LegacyBle::underglow
+    function underglow(): Buffer;
 }

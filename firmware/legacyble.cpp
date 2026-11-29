@@ -24,10 +24,13 @@ class ScratchMaqueenService : public MicroBitBLEService {
     int16_t slots[4] = {};
     uint8_t pendingDisplay[packetSize] = {};
     int pendingLength = 0;
+    uint8_t pendingGlow[12] = {};
+    int pendingGlowLength = 0;
 
     void resetCommands() {
         memset(slots, 0, sizeof(slots));
         pendingLength = 0;
+        pendingGlowLength = 0;
     }
 
 public:
@@ -59,9 +62,19 @@ public:
             const int value = word >= 0x8000 ? word - 0x10000 : word;
             if (slot < 2) {
                 slots[slot] = value;
+            } else if (slot == 2) {
+                // V5 headlight colors: low byte = left, high byte =
+                // right, each a chassis color code (1-7 colors, 8 off,
+                // 13-18 effects). Masked to 6 bits per side.
+                slots[2] = value & 0x3f3f;
             } else if (slot == 3) {
                 slots[3] = value & 0x0c;
             }
+        } else if (data[0] == 0x83 && event->len == 13) {
+            // Bottom WS2812 lamps: 4 lamps x RGB bytes, applied by
+            // the MakeCode fiber (see underglow()).
+            memcpy(pendingGlow, data + 1, 12);
+            pendingGlowLength = 12;
         } else if (data[0] == 0x81 || (data[0] == 0x82 && event->len == 6)) {
             memcpy(pendingDisplay, data, event->len);
             pendingLength = event->len;
@@ -70,6 +83,15 @@ public:
 
     int command(int slot) {
         return slot >= 0 && slot < 4 && getConnected() ? slots[slot] : 0;
+    }
+
+    pxt::Buffer underglow() {
+        if (pendingGlowLength == 0) {
+            return pxt::mkBuffer(nullptr, 0);
+        }
+        pxt::Buffer buf = pxt::mkBuffer(pendingGlow, 12);
+        pendingGlowLength = 0;
+        return buf;
     }
 
     void publish(pxt::Buffer frame) {
@@ -172,12 +194,15 @@ class ScratchMaqueenServiceDal {
     int16_t slots[4] = {};
     uint8_t pendingDisplay[packetSize] = {};
     int pendingLength = 0;
+    uint8_t pendingGlow[12] = {};
+    int pendingGlowLength = 0;
     GattAttribute::Handle_t notifyHandle = 0;
     GattAttribute::Handle_t writeHandle = 0;
 
     void resetCommands() {
         memset(slots, 0, sizeof(slots));
         pendingLength = 0;
+        pendingGlowLength = 0;
     }
 
     bool connected() {
@@ -234,9 +259,19 @@ public:
             const int value = word >= 0x8000 ? word - 0x10000 : word;
             if (slot < 2) {
                 slots[slot] = value;
+            } else if (slot == 2) {
+                // V5 headlight colors: low byte = left, high byte =
+                // right, each a chassis color code (1-7 colors, 8 off,
+                // 13-18 effects). Masked to 6 bits per side.
+                slots[2] = value & 0x3f3f;
             } else if (slot == 3) {
                 slots[3] = value & 0x0c;
             }
+        } else if (data[0] == 0x83 && params->len == 13) {
+            // Bottom WS2812 lamps: 4 lamps x RGB bytes, applied by
+            // the MakeCode fiber (see underglow()).
+            memcpy(pendingGlow, data + 1, 12);
+            pendingGlowLength = 12;
         } else if (data[0] == 0x81 || (data[0] == 0x82 && params->len == 6)) {
             memcpy(pendingDisplay, data, params->len);
             pendingLength = params->len;
@@ -245,6 +280,15 @@ public:
 
     int command(int slot) {
         return slot >= 0 && slot < 4 && connected() ? slots[slot] : 0;
+    }
+
+    pxt::Buffer underglow() {
+        if (pendingGlowLength == 0) {
+            return pxt::mkBuffer(nullptr, 0);
+        }
+        pxt::Buffer buf = pxt::mkBuffer(pendingGlow, 12);
+        pendingGlowLength = 0;
+        return buf;
     }
 
     void publish(pxt::Buffer frame) {
@@ -323,6 +367,17 @@ void publish(pxt::Buffer frame) {
     if (dalService) {
         dalService->publish(frame);
     }
+#endif
+}
+
+//%
+Buffer underglow() {
+#if MICROBIT_CODAL && CONFIG_ENABLED(DEVICE_BLE)
+    return service ? service->underglow() : pxt::mkBuffer(nullptr, 0);
+#elif !MICROBIT_CODAL
+    return dalService ? dalService->underglow() : pxt::mkBuffer(nullptr, 0);
+#else
+    return pxt::mkBuffer(nullptr, 0);
 #endif
 }
 
