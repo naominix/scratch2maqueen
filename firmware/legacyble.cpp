@@ -1,5 +1,13 @@
 #include "pxt.h"
 
+// MakeCode core's native WS2812 sender (libs/core/light.cpp) is
+// linked into every micro:bit build, for both V1 (DAL) and V2
+// (CODAL). The bottom lamps sit on P15 (DigitalPin.P15 == 115).
+namespace light {
+void sendWS2812Buffer(pxt::Buffer buf, int pin);
+}
+constexpr int glowPin = 115;
+
 #if MICROBIT_CODAL && CONFIG_ENABLED(DEVICE_BLE)
 #include "MicroBitBLEManager.h"
 #include "MicroBitBLEService.h"
@@ -15,6 +23,64 @@ constexpr uint8_t characteristicBase[] = {
     0x85, 0x0b, 0x7c, 0x80, 0x22, 0x00, 0x97, 0xcc
 };
 
+
+// Drive the WS2812 strip straight through the PWM peripheral in
+// one-shot mode. The stock CODAL driver (light::sendWS2812Buffer)
+// streams samples through its DataStream framework: buffers are
+// heap-allocated from the PWM interrupt handler and the calling
+// fiber blocks on a lock until playback finishes. Under a
+// sustained animation alongside BLE traffic that machinery made
+// the SoftDevice fault (panic 070) after a few tens of seconds,
+// so the firmware clocks the frame out itself: no heap, no
+// interrupts of its own, no streaming state. PWM2 is otherwise
+// unused by this firmware (the micro:bit speaker is never
+// driven from it).
+void sendGlowFrame(const uint8_t *wire) {
+    static uint16_t seq[96 + 50];
+    static bool configured = false;
+    for (int i = 0; i < 12; ++i) {
+        for (int bit = 0; bit < 8; ++bit) {
+            // Same duty values as CODAL's WS2812B driver at an
+            // 800 kHz sample rate: 12/20 ticks high for a 1 bit,
+            // 5/20 for a 0 bit; the top bit is a polarity flag.
+            seq[i * 8 + bit] = (wire[i] & (0x80 >> bit)) ? (0x8000 | 12) : (0x8000 | 5);
+        }
+    }
+    for (int i = 96; i < 96 + 50; ++i) {
+        seq[i] = 0x8000; // low padding; doubles as the reset latch
+    }
+    if (!configured) {
+        auto *pin = pxt::getPin(glowPin);
+        const uint32_t name = pin ? (uint32_t)pin->name : 15;
+        NRF_PWM2->ENABLE = 0;
+        NRF_PWM2->PSEL.OUT[0] = name >= 32 ? (0x20u | (name - 32)) : name;
+        NRF_PWM2->PSEL.OUT[1] = 0xffffffffu;
+        NRF_PWM2->PSEL.OUT[2] = 0xffffffffu;
+        NRF_PWM2->PSEL.OUT[3] = 0xffffffffu;
+        NRF_PWM2->MODE = 0;        // up counter
+        NRF_PWM2->PRESCALER = 0;   // 16 MHz
+        NRF_PWM2->COUNTERTOP = 20; // 1.25 us per sample
+        NRF_PWM2->DECODER = 0;     // common load, counted refresh
+        NRF_PWM2->LOOP = 0;
+        NRF_PWM2->SHORTS = 0;
+        NRF_PWM2->ENABLE = 1;
+        configured = true;
+    }
+    NRF_PWM2->SEQ[0].PTR = (uint32_t)seq;
+    NRF_PWM2->SEQ[0].CNT = 96 + 50;
+    NRF_PWM2->SEQ[0].REFRESH = 0;
+    NRF_PWM2->SEQ[0].ENDDELAY = 0;
+    NRF_PWM2->EVENTS_SEQEND[0] = 0;
+    NRF_PWM2->EVENTS_STOPPED = 0;
+    NRF_PWM2->TASKS_SEQSTART[0] = 1;
+    // Playback takes about 180 us. Wait for it with interrupts
+    // left enabled, so the DMA never reads a stale buffer and
+    // the SoftDevice is never blocked by this code.
+    for (int waited = 0; waited < 200000 && NRF_PWM2->EVENTS_SEQEND[0] == 0; ++waited) {
+    }
+    NRF_PWM2->TASKS_STOP = 1;
+}
+
 class ScratchMaqueenService : public MicroBitBLEService {
     enum { Notify, Write, CharacteristicCount };
     static constexpr int packetSize = 20;
@@ -24,10 +90,16 @@ class ScratchMaqueenService : public MicroBitBLEService {
     int16_t slots[4] = {};
     uint8_t pendingDisplay[packetSize] = {};
     int pendingLength = 0;
+    uint8_t lastDisplay[packetSize] = {};
+    int lastDisplayLength = 0;
+    uint32_t lastGlowMs = 0;
+    uint8_t pendingGlow[12] = {};
+    int pendingGlowLength = 0;
 
     void resetCommands() {
         memset(slots, 0, sizeof(slots));
         pendingLength = 0;
+        pendingGlowLength = 0;
     }
 
 public:
@@ -67,6 +139,11 @@ public:
             } else if (slot == 3) {
                 slots[3] = value & 0x0c;
             }
+        } else if (data[0] == 0x83 && event->len == 13) {
+            // Bottom WS2812 lamps: 4 lamps x RGB bytes, applied
+            // by publish() in the MakeCode fiber.
+            memcpy(pendingGlow, data + 1, 12);
+            pendingGlowLength = 12;
         } else if (data[0] == 0x81 || (data[0] == 0x82 && event->len == 6)) {
             memcpy(pendingDisplay, data, event->len);
             pendingLength = event->len;
@@ -83,6 +160,33 @@ public:
         }
         notifyChrValue(Notify, frame->data, packetSize);
 
+        // Apply pending bottom-lamp colors in this fiber too,
+        // throttled to at most one send every 200 ms.
+        // Sending every animation frame at the full command
+        // rate (e.g. a rainbow at 10 Hz) loads the BLE stack
+        // for no visual gain, so frames are coalesced to at
+        // most one send every 200 ms. Newer colors overwrite
+        // the pending frame, so the strip always shows the
+        // freshest one.
+        if (pendingGlowLength == 12) {
+            const uint32_t nowMs = (uint32_t)pxt::uBit.systemTime();
+            if (nowMs - lastGlowMs >= 200) {
+                uint8_t rgb[12];
+                memcpy(rgb, pendingGlow, 12);
+                pendingGlowLength = 0;
+                lastGlowMs = nowMs;
+                uint8_t wire[12];
+                for (int i = 0; i < 4; ++i) {
+                    // The Scratch side sends red, green, blue per lamp;
+                    // the WS2812 wire order is green, red, blue.
+                    wire[3 * i] = rgb[3 * i + 1];
+                    wire[3 * i + 1] = rgb[3 * i];
+                    wire[3 * i + 2] = rgb[3 * i + 2];
+                }
+                sendGlowFrame(wire);
+            }
+        }
+
         // Run display work in the MakeCode fiber instead of the BLE callback.
         const int len = pendingLength;
         if (len == 0) {
@@ -91,6 +195,15 @@ public:
         uint8_t command[packetSize];
         memcpy(command, pendingDisplay, len);
         pendingLength = 0;
+        if (len == lastDisplayLength && memcmp(command, lastDisplay, len) == 0) {
+            // The same image or text is already on the display.
+            // Re-applying it would only stop and restart the
+            // display animation work again and again when a
+            // program resends a static image in a loop.
+            return;
+        }
+        memcpy(lastDisplay, command, len);
+        lastDisplayLength = len;
         auto &display = pxt::uBit.display;
         display.stopAnimation();
         if (command[0] == 0x81) {
@@ -177,12 +290,18 @@ class ScratchMaqueenServiceDal {
     int16_t slots[4] = {};
     uint8_t pendingDisplay[packetSize] = {};
     int pendingLength = 0;
+    uint8_t lastDisplay[packetSize] = {};
+    int lastDisplayLength = 0;
+    uint32_t lastGlowMs = 0;
+    uint8_t pendingGlow[12] = {};
+    int pendingGlowLength = 0;
     GattAttribute::Handle_t notifyHandle = 0;
     GattAttribute::Handle_t writeHandle = 0;
 
     void resetCommands() {
         memset(slots, 0, sizeof(slots));
         pendingLength = 0;
+        pendingGlowLength = 0;
     }
 
     bool connected() {
@@ -247,6 +366,11 @@ public:
             } else if (slot == 3) {
                 slots[3] = value & 0x0c;
             }
+        } else if (data[0] == 0x83 && params->len == 13) {
+            // Bottom WS2812 lamps: 4 lamps x RGB bytes, applied
+            // by publish() in the MakeCode fiber.
+            memcpy(pendingGlow, data + 1, 12);
+            pendingGlowLength = 12;
         } else if (data[0] == 0x81 || (data[0] == 0x82 && params->len == 6)) {
             memcpy(pendingDisplay, data, params->len);
             pendingLength = params->len;
@@ -263,6 +387,30 @@ public:
         }
         uBit.ble->gattServer().notify(notifyHandle, frame->data, packetSize);
 
+        // Apply pending bottom-lamp colors in this fiber too,
+        // throttled to at most one send every 200 ms.
+        // See the CODAL implementation above for why. Newer
+        // colors overwrite the pending frame, so the strip
+        // always shows the freshest one.
+        if (pendingGlowLength == 12) {
+            const uint32_t nowMs = (uint32_t)uBit.systemTime();
+            if (nowMs - lastGlowMs >= 200) {
+                uint8_t rgb[12];
+                memcpy(rgb, pendingGlow, 12);
+                pendingGlowLength = 0;
+                lastGlowMs = nowMs;
+                uint8_t wire[12];
+                for (int i = 0; i < 4; ++i) {
+                    // The Scratch side sends red, green, blue per lamp;
+                    // the WS2812 wire order is green, red, blue.
+                    wire[3 * i] = rgb[3 * i + 1];
+                    wire[3 * i + 1] = rgb[3 * i];
+                    wire[3 * i + 2] = rgb[3 * i + 2];
+                }
+                light::sendWS2812Buffer(pxt::mkBuffer(wire, 12), glowPin);
+            }
+        }
+
         // Run display work in the MakeCode fiber instead of the BLE callback.
         const int len = pendingLength;
         if (len == 0) {
@@ -271,6 +419,15 @@ public:
         uint8_t command[packetSize];
         memcpy(command, pendingDisplay, len);
         pendingLength = 0;
+        if (len == lastDisplayLength && memcmp(command, lastDisplay, len) == 0) {
+            // The same image or text is already on the display.
+            // Re-applying it would only stop and restart the
+            // display animation work again and again when a
+            // program resends a static image in a loop.
+            return;
+        }
+        memcpy(lastDisplay, command, len);
+        lastDisplayLength = len;
         auto &display = uBit.display;
         display.stopAnimation();
         if (command[0] == 0x81) {

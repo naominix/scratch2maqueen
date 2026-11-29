@@ -22,6 +22,7 @@ const blockIconURI = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAYA
 const BLECommand = {
     CMD_DISPLAY_TEXT: 0x81,
     CMD_DISPLAY_LED: 0x82,
+    CMD_UNDERGLOW: 0x83,
     CMD_PIN_PWM: 0x92,
     CMD_SLOT_VALUE: 0xA0
 };
@@ -432,6 +433,24 @@ class MicroBitMore {
                 dataView.getUint8(1)]),
             util);
     }
+
+    /**
+     * Send the bottom WS2812 lamp colors (command 0x83):
+     * 4 lamps x RGB bytes. Both chassis generations carry the
+     * same 4-lamp strip on P15.
+     * @param {Array<Array<number>>} colors - the [r, g, b] values of the 4 lamps.
+     * @param {object} util - utility object provided by the runtime.
+     */
+    setUnderglowColors (colors, util) {
+        const bytes = new Uint8Array(12);
+        for (let i = 0; i < 4; i++) {
+            const rgb = colors[i] || [0, 0, 0];
+            bytes[3 * i] = rgb[0];
+            bytes[3 * i + 1] = rgb[1];
+            bytes[3 * i + 2] = rgb[2];
+        }
+        this.send(BLECommand.CMD_UNDERGLOW, bytes, util);
+    }
 }
 
 /**
@@ -548,6 +567,27 @@ class Scratch3Scratch2MaqueenBlocks {
     /**
      * @return {array} - text and values for each headlight color menu element
      */
+    get UNDERGLOW_LED_MENU () {
+        return [
+            {
+                text: '1',
+                value: '1'
+            },
+            {
+                text: '2',
+                value: '2'
+            },
+            {
+                text: '3',
+                value: '3'
+            },
+            {
+                text: '4',
+                value: '4'
+            }
+        ];
+    }
+
     get HEADLIGHT_COLOR_MENU () {
         return [
             {
@@ -652,6 +692,9 @@ class Scratch3Scratch2MaqueenBlocks {
         // that side has not received a color command yet, so the
         // firmware keeps the legacy LED on/off behavior for it.
         this._v5HeadlightColors = {left: 0, right: 0};
+        this._underglowColors = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+        this._rainbowTimer = null;
+        this._rainbowPhase = 0;
     }
 
     /**
@@ -788,6 +831,60 @@ class Scratch3Scratch2MaqueenBlocks {
                             defaultValue: HeadlightColor.WHITE
                         }
                     }
+                },
+                '---',
+                {
+                    opcode: 'underglowAll',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.underglowAll',
+                        default: 'Set bottom lights color to [COLOR]',
+                        description: 'set the color of all the bottom lights (WS2812)'
+                    }),
+                    blockType: BlockType.COMMAND,
+                    arguments: {
+                        COLOR: {
+                            type: ArgumentType.COLOR,
+                            defaultValue: '#ff0000'
+                        }
+                    }
+                },
+                {
+                    opcode: 'underglowOne',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.underglowOne',
+                        default: 'Set bottom light [LED] color to [COLOR]',
+                        description: 'set the color of one of the bottom lights (WS2812)'
+                    }),
+                    blockType: BlockType.COMMAND,
+                    arguments: {
+                        LED: {
+                            type: ArgumentType.STRING,
+                            menu: 'underglowLed',
+                            defaultValue: '1'
+                        },
+                        COLOR: {
+                            type: ArgumentType.COLOR,
+                            defaultValue: '#ff0000'
+                        }
+                    }
+                },
+                {
+                    opcode: 'underglowRainbow',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.underglowRainbow',
+                        default: 'Flow rainbow colors on bottom lights',
+                        description: 'animate the bottom lights (WS2812) with flowing rainbow colors'
+                    }),
+                    blockType: BlockType.COMMAND
+                },
+                {
+                    opcode: 'underglowOff',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.underglowOff',
+                        default: 'Turn off bottom lights',
+                        description: 'turn off all the bottom lights (WS2812)'
+                    }),
+                    blockType: BlockType.COMMAND
                 },
                 '---',
                 {
@@ -928,6 +1025,10 @@ class Scratch3Scratch2MaqueenBlocks {
                 headlightColor: {
                     acceptReporters: true,
                     items: this.HEADLIGHT_COLOR_MENU
+                },
+                underglowLed: {
+                    acceptReporters: true,
+                    items: this.UNDERGLOW_LED_MENU
                 },
                 axis: {
                     acceptReporters: true,
@@ -1120,6 +1221,105 @@ class Scratch3Scratch2MaqueenBlocks {
             this._v5HeadlightColors.left, this._v5HeadlightColors.right, util);
     }
 
+    underglowAll (args, util) {
+        this._stopRainbow();
+        const rgb = this._parseColor(args.COLOR);
+        if (!rgb) return;
+        for (let i = 0; i < 4; i++) {
+            this._underglowColors[i] = rgb;
+        }
+        this._peripheral.setUnderglowColors(this._underglowColors, util);
+    }
+
+    underglowOne (args, util) {
+        this._stopRainbow();
+        const rgb = this._parseColor(args.COLOR);
+        const index = parseInt(args.LED, 10);
+        if (!rgb || !(index >= 1 && index <= 4)) return;
+        this._underglowColors[index - 1] = rgb;
+        this._peripheral.setUnderglowColors(this._underglowColors, util);
+    }
+
+    underglowOff (args, util) {
+        this._stopRainbow();
+        for (let i = 0; i < 4; i++) {
+            this._underglowColors[i] = [0, 0, 0];
+        }
+        this._peripheral.setUnderglowColors(this._underglowColors, util);
+    }
+
+    underglowRainbow (args, util) {
+        this._startRainbow(util);
+    }
+
+    /**
+     * Start the rainbow animation: the hue offset advances on a
+     * timer and a fresh 0x83 frame is sent on every tick, so no
+     * firmware support is needed. Setting a color manually or
+     * turning the lamps off stops the animation.
+     * @param {object} util - utility object provided by the runtime.
+     */
+    _startRainbow (util) {
+        this._stopRainbow();
+        const step = () => {
+            if (!this._peripheral.isConnected()) {
+                this._stopRainbow();
+                return false;
+            }
+            for (let i = 0; i < 4; i++) {
+                this._underglowColors[i] = this._hsvToRgb(
+                    (this._rainbowPhase + (i * 30)) % 360, 1, 1);
+            }
+            this._rainbowPhase = (this._rainbowPhase + 12) % 360;
+            this._peripheral.setUnderglowColors(this._underglowColors, util);
+            return true;
+        };
+        if (step()) {
+            this._rainbowTimer = setInterval(step, 200);
+        }
+    }
+
+    _stopRainbow () {
+        if (this._rainbowTimer !== null) {
+            clearInterval(this._rainbowTimer);
+            this._rainbowTimer = null;
+        }
+    }
+
+    /**
+     * Convert HSV to an [r, g, b] triple with components in 0-255.
+     * @param {number} h - hue in degrees (0-360).
+     * @param {number} s - saturation (0-1).
+     * @param {number} v - value (0-1).
+     * @returns {Array<number>} the RGB triple.
+     */
+    _hsvToRgb (h, s, v) {
+        const c = v * s;
+        const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+        const m = v - c;
+        let rgb;
+        if (h < 60) rgb = [c, x, 0];
+        else if (h < 120) rgb = [x, c, 0];
+        else if (h < 180) rgb = [0, c, x];
+        else if (h < 240) rgb = [0, x, c];
+        else if (h < 300) rgb = [x, 0, c];
+        else rgb = [c, 0, x];
+        return rgb.map(component => Math.round((component + m) * 255));
+    }
+
+    /**
+     * Parse a Scratch color value ('#rrggbb') into [r, g, b].
+     * @param {*} value - the color argument value.
+     * @returns {Array<number>|null} - the RGB triple, or null when invalid.
+     */
+    _parseColor (value) {
+        if (typeof value !== 'string') return null;
+        const match = /^#?([0-9a-fA-F]{6})$/.exec(value.trim());
+        if (!match) return null;
+        const num = parseInt(match[1], 16);
+        return [(num >> 16) & 0xff, (num >> 8) & 0xff, num & 0xff];
+    }
+
     splitToBools (value) {
       let bools = [];
       bools[0] = Math.floor(value / 8);
@@ -1180,6 +1380,11 @@ class Scratch3Scratch2MaqueenBlocks {
                 'scratch2maqueen.ledStateMenu.off': '切',
                 'scratch2maqueen.v5HeadlightLeft': 'V5専用 左ヘッドライトの色を [COLOR] にする',
                 'scratch2maqueen.v5HeadlightRight': 'V5専用 右ヘッドライトの色を [COLOR] にする',
+                'scratch2maqueen.underglowAll': '底面ライトの色を [COLOR] にする',
+                'scratch2maqueen.underglowOne': '底面ライト [LED] 番の色を [COLOR] にする',
+
+                'scratch2maqueen.underglowRainbow': '底面ライトを虹色に流す',
+                'scratch2maqueen.underglowOff': '底面ライトを消す',
                 'scratch2maqueen.headlightColorMenu.red': '赤',
                 'scratch2maqueen.headlightColorMenu.green': '緑',
                 'scratch2maqueen.headlightColorMenu.yellow': '黄',
