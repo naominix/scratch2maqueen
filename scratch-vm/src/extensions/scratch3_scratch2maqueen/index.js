@@ -693,6 +693,8 @@ class Scratch3Scratch2MaqueenBlocks {
         // firmware keeps the legacy LED on/off behavior for it.
         this._v5HeadlightColors = {left: 0, right: 0};
         this._underglowColors = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
+        this._rainbowTimer = null;
+        this._rainbowPhase = 0;
     }
 
     /**
@@ -865,6 +867,15 @@ class Scratch3Scratch2MaqueenBlocks {
                             defaultValue: '#ff0000'
                         }
                     }
+                },
+                {
+                    opcode: 'underglowRainbow',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.underglowRainbow',
+                        default: 'Flow rainbow colors on bottom lights',
+                        description: 'animate the bottom lights (WS2812) with flowing rainbow colors'
+                    }),
+                    blockType: BlockType.COMMAND
                 },
                 {
                     opcode: 'underglowOff',
@@ -1211,6 +1222,7 @@ class Scratch3Scratch2MaqueenBlocks {
     }
 
     underglowAll (args, util) {
+        this._stopRainbow();
         const rgb = this._parseColor(args.COLOR);
         if (!rgb) return;
         for (let i = 0; i < 4; i++) {
@@ -1220,6 +1232,7 @@ class Scratch3Scratch2MaqueenBlocks {
     }
 
     underglowOne (args, util) {
+        this._stopRainbow();
         const rgb = this._parseColor(args.COLOR);
         const index = parseInt(args.LED, 10);
         if (!rgb || !(index >= 1 && index <= 4)) return;
@@ -1228,10 +1241,70 @@ class Scratch3Scratch2MaqueenBlocks {
     }
 
     underglowOff (args, util) {
+        this._stopRainbow();
         for (let i = 0; i < 4; i++) {
             this._underglowColors[i] = [0, 0, 0];
         }
         this._peripheral.setUnderglowColors(this._underglowColors, util);
+    }
+
+    underglowRainbow (args, util) {
+        this._startRainbow(util);
+    }
+
+    /**
+     * Start the rainbow animation: the hue offset advances on a
+     * timer and a fresh 0x83 frame is sent on every tick, so no
+     * firmware support is needed. Setting a color manually or
+     * turning the lamps off stops the animation.
+     * @param {object} util - utility object provided by the runtime.
+     */
+    _startRainbow (util) {
+        this._stopRainbow();
+        const step = () => {
+            if (!this._peripheral.isConnected()) {
+                this._stopRainbow();
+                return false;
+            }
+            for (let i = 0; i < 4; i++) {
+                this._underglowColors[i] = this._hsvToRgb(
+                    (this._rainbowPhase + (i * 30)) % 360, 1, 1);
+            }
+            this._rainbowPhase = (this._rainbowPhase + 6) % 360;
+            this._peripheral.setUnderglowColors(this._underglowColors, util);
+            return true;
+        };
+        if (step()) {
+            this._rainbowTimer = setInterval(step, 100);
+        }
+    }
+
+    _stopRainbow () {
+        if (this._rainbowTimer !== null) {
+            clearInterval(this._rainbowTimer);
+            this._rainbowTimer = null;
+        }
+    }
+
+    /**
+     * Convert HSV to an [r, g, b] triple with components in 0-255.
+     * @param {number} h - hue in degrees (0-360).
+     * @param {number} s - saturation (0-1).
+     * @param {number} v - value (0-1).
+     * @returns {Array<number>} the RGB triple.
+     */
+    _hsvToRgb (h, s, v) {
+        const c = v * s;
+        const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+        const m = v - c;
+        let rgb;
+        if (h < 60) rgb = [c, x, 0];
+        else if (h < 120) rgb = [x, c, 0];
+        else if (h < 180) rgb = [0, c, x];
+        else if (h < 240) rgb = [0, x, c];
+        else if (h < 300) rgb = [x, 0, c];
+        else rgb = [c, 0, x];
+        return rgb.map(component => Math.round((component + m) * 255));
     }
 
     /**
@@ -1309,6 +1382,8 @@ class Scratch3Scratch2MaqueenBlocks {
                 'scratch2maqueen.v5HeadlightRight': 'V5専用 右ヘッドライトの色を [COLOR] にする',
                 'scratch2maqueen.underglowAll': '底面ライトの色を [COLOR] にする',
                 'scratch2maqueen.underglowOne': '底面ライト [LED] 番の色を [COLOR] にする',
+
+                'scratch2maqueen.underglowRainbow': '底面ライトを虹色に流す',
                 'scratch2maqueen.underglowOff': '底面ライトを消す',
                 'scratch2maqueen.headlightColorMenu.red': '赤',
                 'scratch2maqueen.headlightColorMenu.green': '緑',
