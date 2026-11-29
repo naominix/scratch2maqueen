@@ -411,6 +411,27 @@ class MicroBitMore {
             util);
         this._sensors.slot[slotIndex] = slotValue;
     }
+
+    /**
+     * Send the Maqueen Lite V5 headlight colors as command slot 2:
+     * the left color code in the low byte, the right one in the high
+     * byte. This bypasses setSlotValue on purpose, because the
+     * received slot 2 value carries the distance reading and must
+     * not be overwritten locally.
+     * @param {number} leftColor - chassis color code of the left headlight.
+     * @param {number} rightColor - chassis color code of the right headlight.
+     * @param {object} util - utility object provided by the runtime.
+     */
+    setV5HeadlightColors (leftColor, rightColor, util) {
+        const dataView = new DataView(new ArrayBuffer(2));
+        dataView.setInt16(0, leftColor + (rightColor << 8), true);
+        this.send(BLECommand.CMD_SLOT_VALUE,
+            new Uint8Array([
+                2,
+                dataView.getUint8(0),
+                dataView.getUint8(1)]),
+            util);
+    }
 }
 
 /**
@@ -438,6 +459,23 @@ const AxisValues = {
 const LEDState = {
     ON: 'on',
     OFF: 'off'
+};
+
+/**
+ * Enum for Maqueen Lite V5 headlight colors. The values are the
+ * color codes of the V5 chassis chip (1-7 colors, 8 = off).
+ * @readonly
+ * @enum {string}
+ */
+const HeadlightColor = {
+    RED: '1',
+    GREEN: '2',
+    YELLOW: '3',
+    BLUE: '4',
+    PURPLE: '5',
+    CYAN: '6',
+    WHITE: '7',
+    OFF: '8'
 };
 
 /**
@@ -507,6 +545,78 @@ class Scratch3Scratch2MaqueenBlocks {
         ];
     }
 
+    /**
+     * @return {array} - text and values for each headlight color menu element
+     */
+    get HEADLIGHT_COLOR_MENU () {
+        return [
+            {
+                text: formatMessage({
+                    id: 'scratch2maqueen.headlightColorMenu.red',
+                    default: 'red',
+                    description: 'label for red element in headlight color picker'
+                }),
+                value: HeadlightColor.RED
+            },
+            {
+                text: formatMessage({
+                    id: 'scratch2maqueen.headlightColorMenu.green',
+                    default: 'green',
+                    description: 'label for green element in headlight color picker'
+                }),
+                value: HeadlightColor.GREEN
+            },
+            {
+                text: formatMessage({
+                    id: 'scratch2maqueen.headlightColorMenu.yellow',
+                    default: 'yellow',
+                    description: 'label for yellow element in headlight color picker'
+                }),
+                value: HeadlightColor.YELLOW
+            },
+            {
+                text: formatMessage({
+                    id: 'scratch2maqueen.headlightColorMenu.blue',
+                    default: 'blue',
+                    description: 'label for blue element in headlight color picker'
+                }),
+                value: HeadlightColor.BLUE
+            },
+            {
+                text: formatMessage({
+                    id: 'scratch2maqueen.headlightColorMenu.purple',
+                    default: 'purple',
+                    description: 'label for purple element in headlight color picker'
+                }),
+                value: HeadlightColor.PURPLE
+            },
+            {
+                text: formatMessage({
+                    id: 'scratch2maqueen.headlightColorMenu.cyan',
+                    default: 'cyan',
+                    description: 'label for cyan element in headlight color picker'
+                }),
+                value: HeadlightColor.CYAN
+            },
+            {
+                text: formatMessage({
+                    id: 'scratch2maqueen.headlightColorMenu.white',
+                    default: 'white',
+                    description: 'label for white element in headlight color picker'
+                }),
+                value: HeadlightColor.WHITE
+            },
+            {
+                text: formatMessage({
+                    id: 'scratch2maqueen.headlightColorMenu.off',
+                    default: 'off',
+                    description: 'label for off element in headlight color picker'
+                }),
+                value: HeadlightColor.OFF
+            }
+        ];
+    }
+
     get AXIS_MENU () {
         return [
             {
@@ -537,6 +647,11 @@ class Scratch3Scratch2MaqueenBlocks {
 
         // Create a new MicroBit peripheral instance
         this._peripheral = new MicroBitMore(this.runtime, Scratch3Scratch2MaqueenBlocks.EXTENSION_ID);
+
+        // Headlight colors chosen with the V5-only blocks. 0 means
+        // that side has not received a color command yet, so the
+        // firmware keeps the legacy LED on/off behavior for it.
+        this._v5HeadlightColors = {left: 0, right: 0};
     }
 
     /**
@@ -636,6 +751,41 @@ class Scratch3Scratch2MaqueenBlocks {
                             type: ArgumentType.STRING,
                             menu: 'ledState',
                             defaultValue: LEDState.ON
+                        }
+                    }
+                },
+                '---',
+                {
+                    opcode: 'v5HeadlightLeft',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.v5HeadlightLeft',
+                        default: '[V5 only] Set left headlight color to [COLOR]',
+                        description: 'set left headlight color (Maqueen Lite V5 only)'
+                    }),
+                    blockType: BlockType.COMMAND,
+                    arguments: {
+                        COLOR: {
+                            type: ArgumentType.STRING,
+                            menu: 'headlightColor',
+                            acceptReporters: true,
+                            defaultValue: HeadlightColor.WHITE
+                        }
+                    }
+                },
+                {
+                    opcode: 'v5HeadlightRight',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.v5HeadlightRight',
+                        default: '[V5 only] Set right headlight color to [COLOR]',
+                        description: 'set right headlight color (Maqueen Lite V5 only)'
+                    }),
+                    blockType: BlockType.COMMAND,
+                    arguments: {
+                        COLOR: {
+                            type: ArgumentType.STRING,
+                            menu: 'headlightColor',
+                            acceptReporters: true,
+                            defaultValue: HeadlightColor.WHITE
                         }
                     }
                 },
@@ -774,6 +924,10 @@ class Scratch3Scratch2MaqueenBlocks {
                 ledState: {
                     acceptReporters: true,
                     items: this.LED_STATE_MENU
+                },
+                headlightColor: {
+                    acceptReporters: true,
+                    items: this.HEADLIGHT_COLOR_MENU
                 },
                 axis: {
                     acceptReporters: true,
@@ -954,6 +1108,18 @@ class Scratch3Scratch2MaqueenBlocks {
         this._peripheral.setSlotValue(3, this.joinBools(bools), util);
     }
 
+    v5HeadlightLeft (args, util) {
+        this._v5HeadlightColors.left = parseInt(args.COLOR, 10);
+        this._peripheral.setV5HeadlightColors(
+            this._v5HeadlightColors.left, this._v5HeadlightColors.right, util);
+    }
+
+    v5HeadlightRight (args, util) {
+        this._v5HeadlightColors.right = parseInt(args.COLOR, 10);
+        this._peripheral.setV5HeadlightColors(
+            this._v5HeadlightColors.left, this._v5HeadlightColors.right, util);
+    }
+
     splitToBools (value) {
       let bools = [];
       bools[0] = Math.floor(value / 8);
@@ -1011,7 +1177,17 @@ class Scratch3Scratch2MaqueenBlocks {
                 'scratch2maqueen.ledLeft': '左側LED [LED_STATE]',
                 'scratch2maqueen.ledRight': '右側LED [LED_STATE]',
                 'scratch2maqueen.ledStateMenu.on': '入',
-                'scratch2maqueen.ledStateMenu.off': '切'
+                'scratch2maqueen.ledStateMenu.off': '切',
+                'scratch2maqueen.v5HeadlightLeft': 'V5専用 左ヘッドライトの色を [COLOR] にする',
+                'scratch2maqueen.v5HeadlightRight': 'V5専用 右ヘッドライトの色を [COLOR] にする',
+                'scratch2maqueen.headlightColorMenu.red': '赤',
+                'scratch2maqueen.headlightColorMenu.green': '緑',
+                'scratch2maqueen.headlightColorMenu.yellow': '黄',
+                'scratch2maqueen.headlightColorMenu.blue': '青',
+                'scratch2maqueen.headlightColorMenu.purple': '紫',
+                'scratch2maqueen.headlightColorMenu.cyan': 'シアン',
+                'scratch2maqueen.headlightColorMenu.white': '白',
+                'scratch2maqueen.headlightColorMenu.off': '消灯'
             },
             'ja-Hira': {
                 'scratch2maqueen.lightLevel': 'あかるさ',
@@ -1027,7 +1203,17 @@ class Scratch3Scratch2MaqueenBlocks {
                 'scratch2maqueen.ledLeft': 'ひだりがわLED [LED_STATE]',
                 'scratch2maqueen.ledRight': 'みぎがわLED [LED_STATE]',
                 'scratch2maqueen.ledStateMenu.on': 'いり',
-                'scratch2maqueen.ledStateMenu.off': 'きり'
+                'scratch2maqueen.ledStateMenu.off': 'きり',
+                'scratch2maqueen.v5HeadlightLeft': 'V5せんよう ひだりヘッドライトのいろを [COLOR] にする',
+                'scratch2maqueen.v5HeadlightRight': 'V5せんよう みぎヘッドライトのいろを [COLOR] にする',
+                'scratch2maqueen.headlightColorMenu.red': 'あか',
+                'scratch2maqueen.headlightColorMenu.green': 'みどり',
+                'scratch2maqueen.headlightColorMenu.yellow': 'きいろ',
+                'scratch2maqueen.headlightColorMenu.blue': 'あお',
+                'scratch2maqueen.headlightColorMenu.purple': 'むらさき',
+                'scratch2maqueen.headlightColorMenu.cyan': 'シアン',
+                'scratch2maqueen.headlightColorMenu.white': 'しろ',
+                'scratch2maqueen.headlightColorMenu.off': 'けす'
             }
         };
         for (const locale in extTranslations) {

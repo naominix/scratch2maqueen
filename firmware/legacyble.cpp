@@ -59,6 +59,11 @@ public:
             const int value = word >= 0x8000 ? word - 0x10000 : word;
             if (slot < 2) {
                 slots[slot] = value;
+            } else if (slot == 2) {
+                // V5 headlight colors: low byte = left, high byte =
+                // right, each a chassis color code (1-7 colors, 8 off,
+                // 13-18 effects). Masked to 6 bits per side.
+                slots[2] = value & 0x3f3f;
             } else if (slot == 3) {
                 slots[3] = value & 0x0c;
             }
@@ -234,6 +239,11 @@ public:
             const int value = word >= 0x8000 ? word - 0x10000 : word;
             if (slot < 2) {
                 slots[slot] = value;
+            } else if (slot == 2) {
+                // V5 headlight colors: low byte = left, high byte =
+                // right, each a chassis color code (1-7 colors, 8 off,
+                // 13-18 effects). Masked to 6 bits per side.
+                slots[2] = value & 0x3f3f;
             } else if (slot == 3) {
                 slots[3] = value & 0x0c;
             }
