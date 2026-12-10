@@ -23,6 +23,8 @@ const BLECommand = {
     CMD_DISPLAY_TEXT: 0x81,
     CMD_DISPLAY_LED: 0x82,
     CMD_UNDERGLOW: 0x83,
+    CMD_RAINBOW: 0x84,
+    CMD_TONE: 0x85,
     CMD_PIN_PWM: 0x92,
     CMD_SLOT_VALUE: 0xA0
 };
@@ -232,6 +234,33 @@ class MicroBitMore {
      */
     get accelerationZ () {
         return 1000 * this._sensors.accelerationZ / G;
+    }
+
+    /**
+     * The accelerometer reports the gravity direction in the
+     * micro:bit's frame: +Y down the face toward the edge
+     * connector, +Z out of the face, and +X toward the left
+     * as seen facing the board. The micro:bit stands upright
+     * in the Maqueen with its face toward the front of the
+     * car, so at rest gravity points along +Y and the front
+     * of the car is +Z. Pitch and roll follow the Scratch
+     * coordinate convention: the front of the car rising and
+     * tilting to the right are positive.
+     * @return {number} - pitch in degrees: positive when the front of the car rises.
+     */
+    get pitch () {
+        const y = this._sensors.accelerationY;
+        const z = this._sensors.accelerationZ;
+        return Math.round(Math.atan2(-z, y) * 180 / Math.PI);
+    }
+
+    /**
+     * @return {number} - roll in degrees: positive when the car tilts to the right.
+     */
+    get roll () {
+        const x = this._sensors.accelerationX;
+        const y = this._sensors.accelerationY;
+        return Math.round(Math.atan2(-x, y) * 180 / Math.PI);
     }
 
     /**
@@ -450,6 +479,36 @@ class MicroBitMore {
             bytes[3 * i + 2] = rgb[2];
         }
         this.send(BLECommand.CMD_UNDERGLOW, bytes, util);
+    }
+
+    /**
+     * Start or stop the firmware-side rainbow animation
+     * (command 0x84): byte 1 is 1 to start, 0 to stop. The
+     * firmware turns the hue wheel itself, so this is a single
+     * write and no animation frames are streamed from here.
+     * (Streaming a frame per animation tick from the extension
+     * hung V1's BLE stack within minutes when combined with
+     * other commands.)
+     * @param {boolean} active - true to start, false to stop.
+     * @param {object} util - utility object provided by the runtime.
+     */
+    setRainbow (active, util) {
+        this.send(BLECommand.CMD_RAINBOW, new Uint8Array([active ? 1 : 0]), util);
+    }
+
+    /**
+     * Play a tone on the chassis buzzer (command 0x85): the
+     * buzzer is wired to P0, and the firmware plays the tone on
+     * its own fiber. A frequency of 0 stops the current tone.
+     * @param {number} frequency - the frequency in Hz (0-8000).
+     * @param {number} duration - the duration in ms (0-30000).
+     * @param {object} util - utility object provided by the runtime.
+     */
+    playTone (frequency, duration, util) {
+        const freq = Math.max(0, Math.min(Math.round(frequency) || 0, 8000));
+        const ms = Math.max(0, Math.min(Math.round(duration) || 0, 30000));
+        const bytes = new Uint8Array([freq & 0xff, (freq >> 8) & 0xff, ms & 0xff, (ms >> 8) & 0xff]);
+        this.send(BLECommand.CMD_TONE, bytes, util);
     }
 }
 
@@ -674,6 +733,24 @@ class Scratch3Scratch2MaqueenBlocks {
         ];
     }
 
+    get NOTE_MENU () {
+        // Note names for the menu-style note picker: two octaves
+        // plus the top C, labelled in solfege with the scientific
+        // name alongside. Values are MIDI note numbers as strings.
+        const solfege = ['ド', 'ド♯', 'レ', 'レ♯', 'ミ', 'ファ', 'ファ♯', 'ソ', 'ソ♯', 'ラ', 'ラ♯', 'シ'];
+        const letters = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+        const items = [];
+        for (let note = 48; note <= 72; note++) {
+            const index = note % 12;
+            const octave = Math.floor(note / 12) - 1;
+            items.push({
+                text: `${solfege[index]} (${letters[index]}${octave})`,
+                value: String(note)
+            });
+        }
+        return items;
+    }
+
     /**
      * Construct a set of MicroBit blocks.
      * @param {Runtime} runtime - the Scratch 3.0 runtime.
@@ -688,13 +765,30 @@ class Scratch3Scratch2MaqueenBlocks {
         // Create a new MicroBit peripheral instance
         this._peripheral = new MicroBitMore(this.runtime, Scratch3Scratch2MaqueenBlocks.EXTENSION_ID);
 
+        // Piano-picker previews: the editor emits PLAY_NOTE when a
+        // key is pressed in the note field, and extensions are
+        // expected to sound the pitch themselves (the iRobot Root
+        // extension does the same). Without this, key presses in
+        // the picker stay silent.
+        this._playNoteForPicker = this._playNoteForPicker.bind(this);
+        if (runtime && typeof runtime.on === 'function') {
+            runtime.on('PLAY_NOTE', this._playNoteForPicker);
+        }
+
+        // Bumped on STOP_ALL so wait blocks can end their polling
+        // instead of leaving timers behind after a stop.
+        this._waitGeneration = 0;
+        if (runtime && typeof runtime.on === 'function') {
+            runtime.on('STOP_ALL', () => {
+                this._waitGeneration++;
+            });
+        }
+
         // Headlight colors chosen with the V5-only blocks. 0 means
         // that side has not received a color command yet, so the
         // firmware keeps the legacy LED on/off behavior for it.
         this._v5HeadlightColors = {left: 0, right: 0};
         this._underglowColors = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]];
-        this._rainbowTimer = null;
-        this._rainbowPhase = 0;
     }
 
     /**
@@ -746,6 +840,36 @@ class Scratch3Scratch2MaqueenBlocks {
                         description: 'distance to obstacles ahead(cm)'
                     }),
                     blockType: BlockType.REPORTER
+                },
+                {
+                    opcode: 'waitUntilDistanceBelow',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.waitUntilDistanceBelow',
+                        default: 'Wait until the obstacle ahead is within [DIST] cm',
+                        description: 'wait until the distance to the obstacle ahead is DIST cm or less'
+                    }),
+                    blockType: BlockType.COMMAND,
+                    arguments: {
+                        DIST: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: 10
+                        }
+                    }
+                },
+                {
+                    opcode: 'waitUntilDistanceAbove',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.waitUntilDistanceAbove',
+                        default: 'Wait until the obstacle ahead is at least [DIST] cm away',
+                        description: 'wait until the distance to the obstacle ahead is DIST cm or more'
+                    }),
+                    blockType: BlockType.COMMAND,
+                    arguments: {
+                        DIST: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: 20
+                        }
+                    }
                 },
                 {
                     opcode: 'getPatrolLeft',
@@ -886,6 +1010,78 @@ class Scratch3Scratch2MaqueenBlocks {
                     }),
                     blockType: BlockType.COMMAND
                 },
+                {
+                    opcode: 'playBuzzerTone',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.playBuzzerTone',
+                        default: 'Play buzzer tone [FREQ] Hz for [MS] ms',
+                        description: 'play a tone on the buzzer under the chassis (P0)'
+                    }),
+                    blockType: BlockType.COMMAND,
+                    arguments: {
+                        FREQ: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: 440
+                        },
+                        MS: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: 500
+                        }
+                    }
+                },
+                {
+                    opcode: 'playBuzzerNote',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.playBuzzerNote',
+                        default: 'Play buzzer note [NOTE] for [MS] ms',
+                        description: 'play a note on the buzzer under the chassis (P0)'
+                    }),
+                    blockType: BlockType.COMMAND,
+                    arguments: {
+                        NOTE: {
+                            // ArgumentType.NOTE, written as a literal:
+                            // some hosts hand loaded extensions a partial
+                            // ArgumentType table without NOTE, which would
+                            // silently degrade this to a number input and
+                            // lose the piano picker (seen in Scrub).
+                            type: 'note',
+                            defaultValue: 60
+                        },
+                        MS: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: 500
+                        }
+                    }
+                },
+                {
+                    opcode: 'playBuzzerNoteMenu',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.playBuzzerNoteMenu',
+                        default: 'Play buzzer note [NOTE_MENU] for [MS] ms',
+                        description: 'play a note chosen from a menu on the buzzer under the chassis (P0)'
+                    }),
+                    blockType: BlockType.COMMAND,
+                    arguments: {
+                        NOTE_MENU: {
+                            type: ArgumentType.STRING,
+                            menu: 'noteName',
+                            defaultValue: '60'
+                        },
+                        MS: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: 500
+                        }
+                    }
+                },
+                {
+                    opcode: 'stopBuzzer',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.stopBuzzer',
+                        default: 'Stop buzzer',
+                        description: 'stop the buzzer under the chassis'
+                    }),
+                    blockType: BlockType.COMMAND
+                },
                 '---',
                 {
                     opcode: 'whenButtonPressed',
@@ -1011,6 +1207,24 @@ class Scratch3Scratch2MaqueenBlocks {
                             defaultValue: AxisValues.X
                         }
                     }
+                },
+                {
+                    opcode: 'getPitch',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.pitch',
+                        default: 'pitch',
+                        description: 'pitch angle of the car in degrees (front up is positive)'
+                    }),
+                    blockType: BlockType.REPORTER
+                },
+                {
+                    opcode: 'getRoll',
+                    text: formatMessage({
+                        id: 'scratch2maqueen.roll',
+                        default: 'roll',
+                        description: 'roll angle of the car in degrees (tilting right is positive)'
+                    }),
+                    blockType: BlockType.REPORTER
                 }
             ],
             menus: {
@@ -1033,6 +1247,10 @@ class Scratch3Scratch2MaqueenBlocks {
                 axis: {
                     acceptReporters: true,
                     items: this.AXIS_MENU
+                },
+                noteName: {
+                    acceptReporters: true,
+                    items: this.NOTE_MENU
                 }
             }
         };
@@ -1175,6 +1393,48 @@ class Scratch3Scratch2MaqueenBlocks {
         return this._peripheral.getSlotValue(2);
     }
 
+    waitUntilDistanceBelow (args, util) {
+        const threshold = Number(args.DIST);
+        if (isNaN(threshold)) return Promise.resolve();
+        const generation = this._waitGeneration;
+        return new Promise(resolve => {
+            const check = () => {
+                const distance = this.getDistance();
+                // A distance of 0 means "no echo", i.e. nothing
+                // ahead within range, so it never ends the wait.
+                // Also end the wait when the project is stopped,
+                // so no polling timers are left behind.
+                if (generation !== this._waitGeneration || (distance > 0 && distance <= threshold)) {
+                    resolve();
+                } else {
+                    setTimeout(check, 50);
+                }
+            };
+            check();
+        });
+    }
+
+    waitUntilDistanceAbove (args, util) {
+        const threshold = Number(args.DIST);
+        if (isNaN(threshold)) return Promise.resolve();
+        const generation = this._waitGeneration;
+        return new Promise(resolve => {
+            const check = () => {
+                const distance = this.getDistance();
+                // A distance of 0 means "no echo", i.e. nothing
+                // ahead within range, which counts as far away.
+                // Also end the wait when the project is stopped,
+                // so no polling timers are left behind.
+                if (generation !== this._waitGeneration || distance === 0 || distance >= threshold) {
+                    resolve();
+                } else {
+                    setTimeout(check, 50);
+                }
+            };
+            check();
+        });
+    }
+
     getPatrolLeft () {
         let slotValue = this._peripheral.getSlotValue(3);
         let bools = this.splitToBools(slotValue);
@@ -1222,7 +1482,6 @@ class Scratch3Scratch2MaqueenBlocks {
     }
 
     underglowAll (args, util) {
-        this._stopRainbow();
         const rgb = this._parseColor(args.COLOR);
         if (!rgb) return;
         for (let i = 0; i < 4; i++) {
@@ -1232,7 +1491,6 @@ class Scratch3Scratch2MaqueenBlocks {
     }
 
     underglowOne (args, util) {
-        this._stopRainbow();
         const rgb = this._parseColor(args.COLOR);
         const index = parseInt(args.LED, 10);
         if (!rgb || !(index >= 1 && index <= 4)) return;
@@ -1241,7 +1499,6 @@ class Scratch3Scratch2MaqueenBlocks {
     }
 
     underglowOff (args, util) {
-        this._stopRainbow();
         for (let i = 0; i < 4; i++) {
             this._underglowColors[i] = [0, 0, 0];
         }
@@ -1249,63 +1506,76 @@ class Scratch3Scratch2MaqueenBlocks {
     }
 
     underglowRainbow (args, util) {
-        this._startRainbow(util);
+        this._peripheral.setRainbow(true, util);
     }
 
-    /**
-     * Start the rainbow animation: the hue offset advances on a
-     * timer and a fresh 0x83 frame is sent on every tick, so no
-     * firmware support is needed. Setting a color manually or
-     * turning the lamps off stops the animation.
-     * @param {object} util - utility object provided by the runtime.
-     */
-    _startRainbow (util) {
-        this._stopRainbow();
-        const step = () => {
-            if (!this._peripheral.isConnected()) {
-                this._stopRainbow();
-                return false;
+    playBuzzerTone (args, util) {
+        const freq = parseInt(args.FREQ, 10);
+        const ms = parseInt(args.MS, 10);
+        if (isNaN(freq) || isNaN(ms)) return;
+        this._peripheral.playTone(freq, ms, util);
+    }
+
+    playBuzzerNote (args, util) {
+        const note = parseInt(args.NOTE, 10);
+        const ms = parseInt(args.MS, 10);
+        if (isNaN(note) || isNaN(ms)) return;
+        // MIDI note number to frequency: note 69 is A4 (440 Hz).
+        const freq = 440 * Math.pow(2, (note - 69) / 12);
+        this._peripheral.playTone(freq, ms, util);
+    }
+
+    _playNoteForPicker (midiNote, category) {
+        // The category arrives as either the extension's display
+        // name or its ID, depending on the editor version; accept
+        // both and ignore pickers owned by other extensions.
+        if (category !== this.getInfo().name && category !== Scratch3Scratch2MaqueenBlocks.EXTENSION_ID) return;
+        const note = Number(midiNote);
+        if (isNaN(note)) return;
+        const frequency = 440 * Math.pow(2, (note - 69) / 12);
+        if (this._peripheral.isConnected()) {
+            this._peripheral.playTone(frequency, 250);
+            return;
+        }
+        // Not connected yet (composing a project): fall back to a
+        // local preview through the editor's audio engine.
+        this._playLocalNotePreview(frequency, 250);
+    }
+
+    _playLocalNotePreview (frequency, durationMs) {
+        const audioContext = this.runtime && this.runtime.audioEngine && this.runtime.audioEngine.audioContext;
+        if (!audioContext || typeof audioContext.createOscillator !== 'function' || typeof audioContext.createGain !== 'function') return false;
+        try {
+            if (audioContext.state === 'suspended' && typeof audioContext.resume === 'function') {
+                const resume = audioContext.resume();
+                if (resume && typeof resume.catch === 'function') resume.catch(() => {});
             }
-            for (let i = 0; i < 4; i++) {
-                this._underglowColors[i] = this._hsvToRgb(
-                    (this._rainbowPhase + (i * 30)) % 360, 1, 1);
-            }
-            this._rainbowPhase = (this._rainbowPhase + 12) % 360;
-            this._peripheral.setUnderglowColors(this._underglowColors, util);
+            const oscillator = audioContext.createOscillator();
+            const gain = audioContext.createGain();
+            const now = audioContext.currentTime;
+            const end = now + Math.max(1, durationMs) / 1000;
+            oscillator.type = 'square';
+            oscillator.frequency.setValueAtTime(frequency, now);
+            gain.gain.setValueAtTime(0.08, now);
+            gain.gain.exponentialRampToValueAtTime(0.0001, end);
+            oscillator.connect(gain);
+            gain.connect(audioContext.destination);
+            oscillator.start(now);
+            oscillator.stop(end);
             return true;
-        };
-        if (step()) {
-            this._rainbowTimer = setInterval(step, 200);
+        } catch (e) {
+            return false;
         }
     }
 
-    _stopRainbow () {
-        if (this._rainbowTimer !== null) {
-            clearInterval(this._rainbowTimer);
-            this._rainbowTimer = null;
-        }
+    playBuzzerNoteMenu (args, util) {
+        this.playBuzzerNote({NOTE: args.NOTE_MENU, MS: args.MS}, util);
     }
 
-    /**
-     * Convert HSV to an [r, g, b] triple with components in 0-255.
-     * @param {number} h - hue in degrees (0-360).
-     * @param {number} s - saturation (0-1).
-     * @param {number} v - value (0-1).
-     * @returns {Array<number>} the RGB triple.
-     */
-    _hsvToRgb (h, s, v) {
-        const c = v * s;
-        const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
-        const m = v - c;
-        let rgb;
-        if (h < 60) rgb = [c, x, 0];
-        else if (h < 120) rgb = [x, c, 0];
-        else if (h < 180) rgb = [0, c, x];
-        else if (h < 240) rgb = [0, x, c];
-        else if (h < 300) rgb = [x, 0, c];
-        else rgb = [c, 0, x];
-        return rgb.map(component => Math.round((component + m) * 255));
+    stopBuzzer (args, util) {
+        this._peripheral.playTone(0, 0, util);
     }
+
 
     /**
      * Parse a Scratch color value ('#rrggbb') into [r, g, b].
@@ -1360,6 +1630,22 @@ class Scratch3Scratch2MaqueenBlocks {
         }
     }
 
+    /**
+     * Return the pitch angle of the car.
+     * @return {number} - pitch in degrees (front up is positive, front down is negative).
+     */
+    getPitch () {
+        return this._peripheral.pitch;
+    }
+
+    /**
+     * Return the roll angle of the car.
+     * @return {number} - roll in degrees (tilting right is positive, tilting left is negative).
+     */
+    getRoll () {
+        return this._peripheral.roll;
+    }
+
     setupTranslations () {
         const localeSetup = formatMessage.setup();
         const extTranslations = {
@@ -1368,10 +1654,18 @@ class Scratch3Scratch2MaqueenBlocks {
                 'scratch2maqueen.compassHeading': '北からの角度',
                 'scratch2maqueen.magneticForce': '磁力',
                 'scratch2maqueen.acceleration': '加速度 [AXIS]',
+                'scratch2maqueen.pitch': 'ピッチ',
+                'scratch2maqueen.roll': 'ロール',
+                'scratch2maqueen.playBuzzerTone': 'ブザーで [FREQ] Hz を [MS] ミリ秒鳴らす',
+                'scratch2maqueen.playBuzzerNote': 'ブザーで音符 [NOTE] を [MS] ミリ秒鳴らす',
+                'scratch2maqueen.playBuzzerNoteMenu': 'ブザーで音符 [NOTE_MENU] を [MS] ミリ秒鳴らす',
+                'scratch2maqueen.stopBuzzer': 'ブザーを止める',
                 'scratch2maqueen.initialize': '初期化する',
                 'scratch2maqueen.leftMotorSpeed': '左モーターの速さを [VALUE] (-255〜255)にする',
                 'scratch2maqueen.rightMotorSpeed': '右モーターの速さを [VALUE] (-255〜255)にする',
                 'scratch2maqueen.getDistance': '前方の障害物との距離(cm)',
+                'scratch2maqueen.waitUntilDistanceBelow': '前方の障害物が [DIST] cm 以下になるまで待つ',
+                'scratch2maqueen.waitUntilDistanceAbove': '前方の障害物が [DIST] cm 以上になるまで待つ',
                 'scratch2maqueen.getPatrolLeft': '左側床の明るさ(黒:0, 白:1)',
                 'scratch2maqueen.getPatrolRight': '右側床の明るさ(黒:0, 白:1)',
                 'scratch2maqueen.ledLeft': '左側LED [LED_STATE]',
@@ -1399,10 +1693,18 @@ class Scratch3Scratch2MaqueenBlocks {
                 'scratch2maqueen.compassHeading': 'きたからのかくど',
                 'scratch2maqueen.magneticForce': 'じりょく',
                 'scratch2maqueen.acceleration': 'かそくど [AXIS]',
+                'scratch2maqueen.pitch': 'ピッチ',
+                'scratch2maqueen.roll': 'ロール',
+                'scratch2maqueen.playBuzzerTone': 'ブザーで [FREQ] Hz を [MS] ミリびょうならす',
+                'scratch2maqueen.playBuzzerNote': 'ブザーでおんぷ [NOTE] を [MS] ミリびょうならす',
+                'scratch2maqueen.playBuzzerNoteMenu': 'ブザーでおんぷ [NOTE_MENU] を [MS] ミリびょうならす',
+                'scratch2maqueen.stopBuzzer': 'ブザーをとめる',
                 'scratch2maqueen.initialize': 'しょきかする',
                 'scratch2maqueen.leftMotorSpeed': 'ひだりモーターのはやさを [VALUE] (-255〜255)にする',
                 'scratch2maqueen.rightMotorSpeed': 'みぎモーターのはやさを [VALUE] (-255〜255)にする',
                 'scratch2maqueen.getDistance': 'ぜんぽうのしょうがいぶつとのきょり(cm)',
+                'scratch2maqueen.waitUntilDistanceBelow': 'ぜんぽうのしょうがいぶつが [DIST] cm いかに なるまでまつ',
+                'scratch2maqueen.waitUntilDistanceAbove': 'ぜんぽうのしょうがいぶつが [DIST] cm いじょうに なるまでまつ',
                 'scratch2maqueen.getPatrolLeft': 'ひだりがわゆかのあかるさ(くろ:0, しろ:1)',
                 'scratch2maqueen.getPatrolRight': 'みぎがわゆかのあかるさ(くろ:0, しろ:1)',
                 'scratch2maqueen.ledLeft': 'ひだりがわLED [LED_STATE]',

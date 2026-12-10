@@ -141,6 +141,27 @@ function run() {
         }
     })
 
+    control.inBackground(function () {
+        // Buzzer tones requested over BLE (command 0x85) are
+        // played here, on their own fiber, so a long tone never
+        // stalls the sensor or motor loops. The request packs
+        // (duration ms << 16) | frequency Hz; a frequency of 0
+        // stops the current tone.
+        while (true) {
+            const tone = LegacyBle.takeTone()
+            if (tone >= 0) {
+                const freq = tone & 0xffff
+                const duration = (tone >> 16) & 0xffff
+                // Played natively (LegacyBle.playTone): on V2 the
+                // tone is clocked out through the PWM peripheral
+                // directly, because pins.analogPitch faulted with
+                // panic 070 under BLE. A frequency of 0 stops.
+                LegacyBle.playTone(freq, duration)
+            }
+            basic.pause(20)
+        }
+    })
+
     if (!bleOnly) {
         control.inBackground(function () {
             while (true) {

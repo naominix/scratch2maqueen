@@ -8,6 +8,31 @@ void sendWS2812Buffer(pxt::Buffer buf, int pin);
 }
 constexpr int glowPin = 115;
 
+// Convert a hue (0-359) at full saturation and value to RGB
+// bytes. Used by the firmware-side rainbow animation, which
+// replaced the extension-side one: Scratch now sends a single
+// start command and the hue wheel turns in publish(), so a
+// running animation costs no BLE write traffic at all. (A
+// sustained stream of animation writes from the extension,
+// combined with other commands, hung V1's BLE stack within
+// minutes; the static command load does not.)
+inline void hueToRgb(int hue, uint8_t *rgb) {
+    const int sector = hue / 60;              // 0..5
+    const int frac = (hue % 60) * 255 / 60;   // 0..255 ramp
+    uint8_t r = 0, g = 0, b = 0;
+    switch (sector) {
+        case 0: r = 255; g = (uint8_t)frac; b = 0; break;
+        case 1: r = (uint8_t)(255 - frac); g = 255; b = 0; break;
+        case 2: r = 0; g = 255; b = (uint8_t)frac; break;
+        case 3: r = 0; g = (uint8_t)(255 - frac); b = 255; break;
+        case 4: r = (uint8_t)frac; g = 0; b = 255; break;
+        default: r = 255; g = 0; b = (uint8_t)(255 - frac); break;
+    }
+    rgb[0] = r;
+    rgb[1] = g;
+    rgb[2] = b;
+}
+
 #if MICROBIT_CODAL && CONFIG_ENABLED(DEVICE_BLE)
 #include "MicroBitBLEManager.h"
 #include "MicroBitBLEService.h"
@@ -95,11 +120,18 @@ class ScratchMaqueenService : public MicroBitBLEService {
     uint32_t lastGlowMs = 0;
     uint8_t pendingGlow[12] = {};
     int pendingGlowLength = 0;
+    bool rainbowActive = false;
+    int rainbowHue = 0;
+    int toneFreq = 0;
+    int toneMs = 0;
+    bool tonePending = false;
 
     void resetCommands() {
         memset(slots, 0, sizeof(slots));
         pendingLength = 0;
         pendingGlowLength = 0;
+        rainbowActive = false;
+        tonePending = false;
     }
 
 public:
@@ -141,9 +173,29 @@ public:
             }
         } else if (data[0] == 0x83 && event->len == 13) {
             // Bottom WS2812 lamps: 4 lamps x RGB bytes, applied
-            // by publish() in the MakeCode fiber.
+            // by publish() in the MakeCode fiber. Setting colors
+            // by hand stops a running rainbow.
+            rainbowActive = false;
             memcpy(pendingGlow, data + 1, 12);
             pendingGlowLength = 12;
+        } else if (data[0] == 0x84 && event->len == 2) {
+            // Rainbow animation control: byte 1 != 0 starts the
+            // animation (from red), 0 stops it. The animation
+            // itself runs in publish(); see hueToRgb above.
+            rainbowActive = data[1] != 0;
+            if (rainbowActive) {
+                rainbowHue = 0;
+            }
+        } else if (data[0] == 0x85 && event->len == 5) {
+            // Buzzer tone on P0: bytes 1-2 hold the frequency in
+            // Hz and bytes 3-4 the duration in ms, both
+            // little-endian. A frequency of 0 stops the tone.
+            // Only the request is recorded here; the MakeCode
+            // fiber plays it (see takeTone and main.ts), so a
+            // long tone never blocks this handler.
+            toneFreq = data[1] | (data[2] << 8);
+            toneMs = data[3] | (data[4] << 8);
+            tonePending = true;
         } else if (data[0] == 0x81 || (data[0] == 0x82 && event->len == 6)) {
             memcpy(pendingDisplay, data, event->len);
             pendingLength = event->len;
@@ -152,6 +204,17 @@ public:
 
     int command(int slot) {
         return slot >= 0 && slot < 4 && getConnected() ? slots[slot] : 0;
+    }
+
+    int takeTone() {
+        // Returns the pending buzzer request packed as
+        // (duration ms << 16) | frequency Hz, or -1 when no
+        // request is waiting. Each request is handed out once.
+        if (!tonePending) {
+            return -1;
+        }
+        tonePending = false;
+        return (toneMs << 16) | toneFreq;
     }
 
     void publish(pxt::Buffer frame) {
@@ -183,6 +246,29 @@ public:
                     wire[3 * i + 1] = rgb[3 * i];
                     wire[3 * i + 2] = rgb[3 * i + 2];
                 }
+                sendGlowFrame(wire);
+            }
+        }
+
+        // Firmware-side rainbow animation: while it runs, the
+        // hue wheel turns here at the same 200 ms cadence (12
+        // degrees per step, lamps offset by 30 degrees, as the
+        // old extension-side animation did). A manual color
+        // frame (pendingGlow) takes precedence and stops the
+        // rainbow in the write handler.
+        if (rainbowActive && pendingGlowLength == 0) {
+            const uint32_t nowMs = (uint32_t)pxt::uBit.systemTime();
+            if (nowMs - lastGlowMs >= 200) {
+                lastGlowMs = nowMs;
+                uint8_t wire[12];
+                for (int i = 0; i < 4; ++i) {
+                    uint8_t rgb[3];
+                    hueToRgb((rainbowHue + 30 * i) % 360, rgb);
+                    wire[3 * i] = rgb[1];
+                    wire[3 * i + 1] = rgb[0];
+                    wire[3 * i + 2] = rgb[2];
+                }
+                rainbowHue = (rainbowHue + 12) % 360;
                 sendGlowFrame(wire);
             }
         }
@@ -295,6 +381,11 @@ class ScratchMaqueenServiceDal {
     uint32_t lastGlowMs = 0;
     uint8_t pendingGlow[12] = {};
     int pendingGlowLength = 0;
+    bool rainbowActive = false;
+    int rainbowHue = 0;
+    int toneFreq = 0;
+    int toneMs = 0;
+    bool tonePending = false;
     GattAttribute::Handle_t notifyHandle = 0;
     GattAttribute::Handle_t writeHandle = 0;
 
@@ -302,6 +393,8 @@ class ScratchMaqueenServiceDal {
         memset(slots, 0, sizeof(slots));
         pendingLength = 0;
         pendingGlowLength = 0;
+        rainbowActive = false;
+        tonePending = false;
     }
 
     bool connected() {
@@ -368,9 +461,29 @@ public:
             }
         } else if (data[0] == 0x83 && params->len == 13) {
             // Bottom WS2812 lamps: 4 lamps x RGB bytes, applied
-            // by publish() in the MakeCode fiber.
+            // by publish() in the MakeCode fiber. Setting colors
+            // by hand stops a running rainbow.
+            rainbowActive = false;
             memcpy(pendingGlow, data + 1, 12);
             pendingGlowLength = 12;
+        } else if (data[0] == 0x84 && params->len == 2) {
+            // Rainbow animation control: byte 1 != 0 starts the
+            // animation (from red), 0 stops it. The animation
+            // itself runs in publish(); see hueToRgb above.
+            rainbowActive = data[1] != 0;
+            if (rainbowActive) {
+                rainbowHue = 0;
+            }
+        } else if (data[0] == 0x85 && params->len == 5) {
+            // Buzzer tone on P0: bytes 1-2 hold the frequency in
+            // Hz and bytes 3-4 the duration in ms, both
+            // little-endian. A frequency of 0 stops the tone.
+            // Only the request is recorded here; the MakeCode
+            // fiber plays it (see takeTone and main.ts), so a
+            // long tone never blocks this handler.
+            toneFreq = data[1] | (data[2] << 8);
+            toneMs = data[3] | (data[4] << 8);
+            tonePending = true;
         } else if (data[0] == 0x81 || (data[0] == 0x82 && params->len == 6)) {
             memcpy(pendingDisplay, data, params->len);
             pendingLength = params->len;
@@ -379,6 +492,17 @@ public:
 
     int command(int slot) {
         return slot >= 0 && slot < 4 && connected() ? slots[slot] : 0;
+    }
+
+    int takeTone() {
+        // Returns the pending buzzer request packed as
+        // (duration ms << 16) | frequency Hz, or -1 when no
+        // request is waiting. Each request is handed out once.
+        if (!tonePending) {
+            return -1;
+        }
+        tonePending = false;
+        return (toneMs << 16) | toneFreq;
     }
 
     void publish(pxt::Buffer frame) {
@@ -407,6 +531,29 @@ public:
                     wire[3 * i + 1] = rgb[3 * i];
                     wire[3 * i + 2] = rgb[3 * i + 2];
                 }
+                light::sendWS2812Buffer(pxt::mkBuffer(wire, 12), glowPin);
+            }
+        }
+
+        // Firmware-side rainbow animation: while it runs, the
+        // hue wheel turns here at the same 200 ms cadence (12
+        // degrees per step, lamps offset by 30 degrees, as the
+        // old extension-side animation did). A manual color
+        // frame (pendingGlow) takes precedence and stops the
+        // rainbow in the write handler.
+        if (rainbowActive && pendingGlowLength == 0) {
+            const uint32_t nowMs = (uint32_t)uBit.systemTime();
+            if (nowMs - lastGlowMs >= 200) {
+                lastGlowMs = nowMs;
+                uint8_t wire[12];
+                for (int i = 0; i < 4; ++i) {
+                    uint8_t rgb[3];
+                    hueToRgb((rainbowHue + 30 * i) % 360, rgb);
+                    wire[3 * i] = rgb[1];
+                    wire[3 * i + 1] = rgb[0];
+                    wire[3 * i + 2] = rgb[2];
+                }
+                rainbowHue = (rainbowHue + 12) % 360;
                 light::sendWS2812Buffer(pxt::mkBuffer(wire, 12), glowPin);
             }
         }
@@ -477,6 +624,98 @@ int command(int slot) {
     return dalService ? dalService->command(slot) : 0;
 #else
     return 0;
+#endif
+}
+
+//%
+int takeTone() {
+#if MICROBIT_CODAL && CONFIG_ENABLED(DEVICE_BLE)
+    return service ? service->takeTone() : -1;
+#elif !MICROBIT_CODAL
+    return dalService ? dalService->takeTone() : -1;
+#else
+    return -1;
+#endif
+}
+
+//%
+void playTone(int freq, int ms) {
+#if MICROBIT_CODAL && CONFIG_ENABLED(DEVICE_BLE)
+    // Drive the buzzer on P0 straight through PWM1, bypassing
+    // CODAL's pin/PWM allocator: pins.analogPitch faulted with
+    // panic 070 as soon as a tone was requested, most likely
+    // because the allocator handed the tone the PWM2 instance
+    // this firmware already drives directly for the glow lamps
+    // (or clashed with the SoftDevice some other way). PWM1 is
+    // used by nothing else in this firmware. A frequency of 0
+    // stops the current tone; a duration of 0 leaves it playing
+    // until the next call.
+    if (freq <= 0) {
+        NRF_PWM1->TASKS_STOP = 1;
+        NRF_PWM1->ENABLE = 0;
+        NRF_PWM1->PSEL.OUT[0] = 0xffffffffu;
+        return;
+    }
+    // Smallest prescaler that keeps the period inside the
+    // 15-bit countertop at this frequency.
+    uint32_t prescaler = 0;
+    uint32_t ticks = 16000000u;
+    while (prescaler < 7 && ticks / (uint32_t)freq > 32767u) {
+        prescaler++;
+        ticks >>= 1;
+    }
+    const uint32_t top = ticks / (uint32_t)freq;
+    static uint16_t duty[256];
+    for (int i = 0; i < 256; ++i) {
+        duty[i] = (uint16_t)(0x8000u | (top / 2));
+    }
+    auto *pin = pxt::getPin(100); // DigitalPin.P0 == 100
+    const uint32_t name = pin ? (uint32_t)pin->name : 2;
+    NRF_PWM1->TASKS_STOP = 1;
+    NRF_PWM1->ENABLE = 0;
+    NRF_PWM1->PSEL.OUT[0] = name >= 32 ? (0x20u | (name - 32)) : name;
+    NRF_PWM1->PSEL.OUT[1] = 0xffffffffu;
+    NRF_PWM1->PSEL.OUT[2] = 0xffffffffu;
+    NRF_PWM1->PSEL.OUT[3] = 0xffffffffu;
+    NRF_PWM1->MODE = 0; // up counter
+    NRF_PWM1->PRESCALER = prescaler;
+    NRF_PWM1->COUNTERTOP = top;
+    NRF_PWM1->DECODER = 0; // common load
+    // Two sequences of 256 identical duty values, looped the
+    // maximum number of times: effectively endless playback
+    // until stopped below, with no interrupts and no heap.
+    NRF_PWM1->LOOP = 32767;
+    NRF_PWM1->SHORTS = 0;
+    NRF_PWM1->SEQ[0].PTR = (uint32_t)duty;
+    NRF_PWM1->SEQ[0].CNT = 256;
+    NRF_PWM1->SEQ[0].REFRESH = 0;
+    NRF_PWM1->SEQ[0].ENDDELAY = 0;
+    NRF_PWM1->SEQ[1].PTR = (uint32_t)duty;
+    NRF_PWM1->SEQ[1].CNT = 256;
+    NRF_PWM1->SEQ[1].REFRESH = 0;
+    NRF_PWM1->SEQ[1].ENDDELAY = 0;
+    NRF_PWM1->ENABLE = 1;
+    NRF_PWM1->TASKS_SEQSTART[0] = 1;
+    if (ms > 0) {
+        pxt::uBit.sleep(ms);
+        NRF_PWM1->TASKS_STOP = 1;
+        NRF_PWM1->ENABLE = 0;
+        NRF_PWM1->PSEL.OUT[0] = 0xffffffffu;
+    }
+#elif !MICROBIT_CODAL
+    if (freq <= 0) {
+        uBit.io.P0.setAnalogValue(0);
+        return;
+    }
+    uBit.io.P0.setAnalogPeriodUs(1000000 / freq);
+    uBit.io.P0.setAnalogValue(512);
+    if (ms > 0) {
+        uBit.sleep(ms);
+        uBit.io.P0.setAnalogValue(0);
+    }
+#else
+    (void)freq;
+    (void)ms;
 #endif
 }
 
