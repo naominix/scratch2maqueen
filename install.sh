@@ -16,7 +16,7 @@ DESCRIPTION="\
     {${LF}\
         name: 'Scratch2Maqueen',${LF}\
         extensionId: 'scratch2maqueen',${LF}\
-        collaborator: 'champierre',${LF}\
+        collaborator: 'champierre, naominix',${LF}\
         iconURL: scratch2maqueenIconURL,${LF}\
         insetIconURL: scratch2maqueenInsetIconURL,${LF}\
         description: (${LF}\
